@@ -1,0 +1,287 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/example/splitbrowser
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SplitBrowser"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.splitbrowser"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.splitbrowser"
+                  minSdk = 30
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.webkit:webkit:1.12.1")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Split Browser"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/splitbrowser/MainActivity.kt <<'EOF'
+          package com.example.splitbrowser
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowInsets
+          import android.view.inputmethod.EditorInfo
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.webkit.ProfileStore
+          import androidx.webkit.WebViewCompat
+          import androidx.webkit.WebViewFeature
+
+          class MainActivity : Activity() {
+              private val accounts = LinkedHashMap<String, String>()
+              private val views = HashMap<String, WebView>()
+              private var current = ""
+              private lateinit var container: FrameLayout
+              private lateinit var urlBox: EditText
+              private lateinit var accountBtn: Button
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                      setContentView(TextView(this).apply {
+                          text = "Separate accounts need a newer Android System WebView. Update it in Google Play, then reopen this app."
+                          textSize = 18f
+                          setPadding(48, 160, 48, 48)
+                      })
+                      return
+                  }
+                  loadAccounts()
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setOnApplyWindowInsetsListener { v, ins ->
+                      val s = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+                      v.setPadding(s.left, s.top, s.right, s.bottom)
+                      ins
+                  }
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.gravity = Gravity.CENTER_VERTICAL
+                  accountBtn = Button(this)
+                  accountBtn.isAllCaps = false
+                  accountBtn.setOnClickListener { pickAccount() }
+                  urlBox = EditText(this)
+                  urlBox.hint = "Search or type address"
+                  urlBox.setSingleLine()
+                  urlBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                  urlBox.imeOptions = EditorInfo.IME_ACTION_GO
+                  urlBox.setOnEditorActionListener { _, _, _ -> go(); true }
+                  bar.addView(accountBtn)
+                  bar.addView(urlBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                  container = FrameLayout(this)
+
+                  val nav = LinearLayout(this)
+                  nav.orientation = LinearLayout.HORIZONTAL
+                  fun navBtn(label: String, action: () -> Unit) {
+                      val b = Button(this)
+                      b.text = label
+                      b.setOnClickListener { action() }
+                      nav.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  }
+                  navBtn("Back") { views[current]?.let { if (it.canGoBack()) it.goBack() } }
+                  navBtn("Forward") { views[current]?.let { if (it.canGoForward()) it.goForward() } }
+                  navBtn("Reload") { views[current]?.reload() }
+
+                  root.addView(bar)
+                  root.addView(container, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  root.addView(nav)
+                  setContentView(root)
+
+                  show(accounts.keys.first())
+              }
+
+              private fun loadAccounts() {
+                  val raw = getSharedPreferences("accounts", Context.MODE_PRIVATE).getString("list", "") ?: ""
+                  raw.lines().filter { it.contains("\t") }.forEach {
+                      val p = it.split("\t", limit = 2)
+                      accounts[p[0]] = p[1]
+                  }
+                  if (accounts.isEmpty()) {
+                      accounts["acct_1"] = "Account 1"
+                      saveAccounts()
+                  }
+              }
+
+              private fun saveAccounts() {
+                  val raw = accounts.entries.joinToString("\n") { it.key + "\t" + it.value }
+                  getSharedPreferences("accounts", Context.MODE_PRIVATE).edit().putString("list", raw).apply()
+              }
+
+              private fun makeWebView(id: String): WebView {
+                  ProfileStore.getInstance().getOrCreateProfile(id)
+                  val wv = WebView(this)
+                  WebViewCompat.setProfile(wv, id)
+                  wv.settings.javaScriptEnabled = true
+                  wv.settings.domStorageEnabled = true
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun onPageFinished(view: WebView, url: String) {
+                          if (views[current] === view) urlBox.setText(url)
+                      }
+                  }
+                  wv.webChromeClient = WebChromeClient()
+                  container.addView(wv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                  wv.loadUrl("https://duckduckgo.com")
+                  return wv
+              }
+
+              private fun show(id: String) {
+                  current = id
+                  val wv = views.getOrPut(id) { makeWebView(id) }
+                  views.values.forEach { it.visibility = if (it === wv) View.VISIBLE else View.GONE }
+                  accountBtn.text = (accounts[id] ?: "Account") + " \u25BE"
+                  urlBox.setText(wv.url ?: "")
+              }
+
+              private fun go() {
+                  val t = urlBox.text.toString().trim()
+                  if (t.isEmpty()) return
+                  val u = if (t.startsWith("http://") || t.startsWith("https://")) t
+                  else if (!t.contains(" ") && t.contains(".")) "https://" + t
+                  else "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(t, "UTF-8")
+                  views[current]?.loadUrl(u)
+              }
+
+              private fun pickAccount() {
+                  val ids = accounts.keys.toList()
+                  val names = ids.map { accounts[it] ?: "" }.toTypedArray()
+                  AlertDialog.Builder(this)
+                      .setTitle("Accounts")
+                      .setItems(names) { _, i -> show(ids[i]) }
+                      .setPositiveButton("Add") { _, _ -> addAccount() }
+                      .setNeutralButton("Delete current") { _, _ -> deleteCurrent() }
+                      .show()
+              }
+
+              private fun addAccount() {
+                  val input = EditText(this)
+                  input.hint = "Name, e.g. Work"
+                  AlertDialog.Builder(this)
+                      .setTitle("New account")
+                      .setView(input)
+                      .setPositiveButton("Create") { _, _ ->
+                          val name = input.text.toString().replace("\t", " ").replace("\n", " ").trim()
+                              .ifEmpty { "Account " + (accounts.size + 1) }
+                          val id = "acct_" + System.currentTimeMillis()
+                          accounts[id] = name
+                          saveAccounts()
+                          show(id)
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun deleteCurrent() {
+                  if (accounts.size <= 1) {
+                      Toast.makeText(this, "Keep at least one account.", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val id = current
+                  AlertDialog.Builder(this)
+                      .setTitle("Delete " + (accounts[id] ?: "account") + "?")
+                      .setMessage("This removes its logins, cookies and saved site data.")
+                      .setPositiveButton("Delete") { _, _ ->
+                          views.remove(id)?.let { container.removeView(it); it.destroy() }
+                          accounts.remove(id)
+                          saveAccounts()
+                          try { ProfileStore.getInstance().deleteProfile(id) } catch (e: Exception) { }
+                          show(accounts.keys.first())
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  val wv = views[current]
+                  if (wv != null && wv.canGoBack()) wv.goBack() else super.onBackPressed()
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SplitBrowser-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
